@@ -44,7 +44,17 @@ project(CryptoTicker C CXX ASM) # set project name
 pico_sdk_init()
 
 # Add executable. Default name is the project name, version 0.1
-add_executable(CryptoTicker CryptoTicker.c )
+add_executable(CryptoTicker
+        CryptoTicker.c
+        epd/DEV_Config.c
+        epd/EPD_2in9_V2.c
+        epd/GUI_Paint.c
+        epd/font8.c
+        epd/font12.c
+        epd/font16.c
+        epd/font20.c
+        epd/font24.c
+        )
 pico_set_program_name(CryptoTicker "CryptoTicker")
 pico_set_program_version(CryptoTicker "0.1")
 
@@ -52,11 +62,13 @@ pico_set_program_version(CryptoTicker "0.1")
 target_compile_definitions(CryptoTicker PRIVATE
     WIFI_SSID=${WIFI_SSID}
     WIFI_PASS=${WIFI_PASS}
+    TICKER=${TICKER}
+    DISP_NAME=${DISP_NAME}
     )
 
 # Modify the below lines to enable/disable output over UART/USB
-pico_enable_stdio_uart(CryptoTicker 1)
-pico_enable_stdio_usb(CryptoTicker 0)
+pico_enable_stdio_uart(CryptoTicker 0)
+pico_enable_stdio_usb(CryptoTicker 1)
 
 # Add the standard library to the build
 target_link_libraries(CryptoTicker
@@ -65,11 +77,13 @@ target_link_libraries(CryptoTicker
 # Add the standard include files to the build
 target_include_directories(CryptoTicker PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}
+        ${CMAKE_CURRENT_LIST_DIR}/epd
 )
 
 # Add any user requested libraries
 target_link_libraries(CryptoTicker 
         pico_cyw43_arch_lwip_poll
+        hardware_spi
         )
 
 pico_add_extra_outputs(CryptoTicker)
