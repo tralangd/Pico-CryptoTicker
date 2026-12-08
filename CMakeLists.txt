@@ -58,12 +58,18 @@ add_executable(CryptoTicker
 pico_set_program_name(CryptoTicker "CryptoTicker")
 pico_set_program_version(CryptoTicker "0.1")
 
+# UTC_OFFSET (hours, e.g. -5 or 5.5) is optional; default to UTC
+if (NOT DEFINED UTC_OFFSET OR UTC_OFFSET STREQUAL "")
+    set(UTC_OFFSET 0)
+endif()
+
 # export .env parameters to compiler
 target_compile_definitions(CryptoTicker PRIVATE
     WIFI_SSID=${WIFI_SSID}
     WIFI_PASS=${WIFI_PASS}
     TICKER=${TICKER}
     DISP_NAME=${DISP_NAME}
+    UTC_OFFSET=${UTC_OFFSET}
     )
 
 # Modify the below lines to enable/disable output over UART/USB

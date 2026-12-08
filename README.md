@@ -1,19 +1,24 @@
 # Pico-CryptoTicker
 
-Periodically updates and displays the 24-hour price history of a stock ticker of your choosing.
+Displays and periodically updates the 24-hour price history of a stock ticker of your choosing.
 
 ## Requirements
 
-### Hardware
+Hardware:
 - Raspberry Pi Pico WH
 - Waveshare Pico ePaper 2.9 V2
 
-### Software
+Software:
 - Raspberry Pi Pico C/C++ SDK
 
 ## Setup
 
-Copy or rename ```.env-template``` to ```.env``` and enter your WiFi SSID, WiFi Password, the name of the ticker you wish to track as listed on Yahoo Finance, and its display name (up to 5 characters).
+Copy or rename ```.env-template``` to ```.env``` and enter your
+- Wi-Fi SSID
+- Wi-Fi Password
+- the name of the ticker you wish to track (as listed on Yahoo Finance)
+- the ticker's display name
+- your local UTC timezone offset (will NOT automatically update during a daylight savings time change)
 
 Compile and run using VScode with the Raspberry Pi Pico extension.
 
