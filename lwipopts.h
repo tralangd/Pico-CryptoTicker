@@ -26,7 +26,9 @@
 #define LWIP_ETHERNET               1
 #define LWIP_ICMP                   1
 #define LWIP_RAW                    1
-#define TCP_WND                     (8 * TCP_MSS)
+// Must exceed MBEDTLS_SSL_MAX_CONTENT_LEN (16384) so a full TLS record can
+// arrive without the receive window stalling
+#define TCP_WND                     (16 * TCP_MSS)
 #define TCP_MSS                     1460
 #define TCP_SND_BUF                 (8 * TCP_MSS)
 #define TCP_SND_QUEUELEN            ((4 * (TCP_SND_BUF) + (TCP_MSS - 1)) / (TCP_MSS))
@@ -49,6 +51,11 @@
 #define LWIP_NETIF_TX_SINGLE_PBUF   1
 #define DHCP_DOES_ARP_CHECK         0
 #define LWIP_DHCP_DOES_ACD_CHECK    0
+
+// TLS (HTTPS) support via lwIP's altcp layer + mbedTLS
+#define LWIP_ALTCP                  1
+#define LWIP_ALTCP_TLS              1
+#define LWIP_ALTCP_TLS_MBEDTLS      1
 
 #ifndef NDEBUG
 #define LWIP_DEBUG                  1
@@ -84,3 +91,11 @@
 #define PPP_DEBUG                   LWIP_DBG_OFF
 #define SLIP_DEBUG                  LWIP_DBG_OFF
 #define DHCP_DEBUG                  LWIP_DBG_OFF
+
+// Temporary TLS diagnostics: print the mbedTLS error code when the HTTPS
+// handshake fails ("mbedtls_ssl_handshake failed: <code>"). LWIP_DEBUG is
+// forced on because Release builds define NDEBUG; all other lwIP debug
+// categories above stay off. Remove this block once HTTPS is working.
+#undef  LWIP_DEBUG
+#define LWIP_DEBUG                  1
+#define ALTCP_MBEDTLS_DEBUG         LWIP_DBG_ON

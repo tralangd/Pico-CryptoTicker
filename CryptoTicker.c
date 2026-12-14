@@ -1,10 +1,22 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <math.h>
 #include "pico/stdlib.h"
 #include "pico/cyw43_arch.h"
+#include "lwip/altcp.h"
+#include "lwip/altcp_tls.h"
 #include "lwip/dns.h"
+#include "mbedtls/ssl.h"
+#include "mbedtls/aes.h"
+#include "mbedtls/bignum.h"
+#include "mbedtls/ctr_drbg.h"
+#include "mbedtls/ecp.h"
+#include "mbedtls/md5.h"
+#include "mbedtls/sha1.h"
+#include "mbedtls/sha256.h"
+#include "mbedtls/sha512.h"
 #include "lwip/pbuf.h"
 #include "lwip/udp.h"
 #include "EPD_2in9_V2.h"
@@ -58,7 +70,7 @@ static void ntp_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
 }
 
 // Poll the Wi-Fi driver until *flag is set or the deadline passes
-static bool ntp_wait(volatile bool *flag, absolute_time_t deadline)
+static bool net_wait(volatile bool *flag, absolute_time_t deadline)
 {
     while (!*flag && !time_reached(deadline)) {
         cyw43_arch_poll();
@@ -83,7 +95,7 @@ static bool ntp_get_time(time_t *out)
         printf("NTP: DNS request failed (%d)\n", err);
         return false;
     }
-    if (!ntp_wait(&ntp_state.dns_done, deadline) || !ntp_state.dns_ok) {
+    if (!net_wait(&ntp_state.dns_done, deadline) || !ntp_state.dns_ok) {
         printf("NTP: could not resolve %s\n", NTP_SERVER);
         return false;
     }
@@ -106,7 +118,7 @@ static bool ntp_get_time(time_t *out)
     pbuf_free(p);
     cyw43_arch_lwip_end();
 
-    bool ok = ntp_wait(&ntp_state.done, deadline);
+    bool ok = net_wait(&ntp_state.done, deadline);
 
     cyw43_arch_lwip_begin();
     udp_remove(pcb);
@@ -117,6 +129,257 @@ static bool ntp_get_time(time_t *out)
         return false;
     }
     *out = ntp_state.utc;
+    return true;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Minimal HTTPS GET client (lwIP altcp + mbedTLS, HTTP/1.0)                */
+/* ------------------------------------------------------------------------ */
+
+#define HTTPS_PORT          443
+#define HTTP_BUF_SIZE       8192    // headers + body; responses beyond this are truncated
+#define HTTP_TIMEOUT_MS     15000
+
+#define PRICE_HOST          "query1.finance.yahoo.com"
+#define PRICE_PATH_FMT      "/v8/finance/chart/%s?range=0m"
+
+static char http_buf[HTTP_BUF_SIZE];
+
+// Shared between https_get() and the lwIP callbacks (static for the same
+// reason as ntp_state)
+static struct {
+    struct altcp_pcb *pcb;
+    ip_addr_t server;
+    volatile bool dns_done;
+    volatile bool dns_ok;
+    volatile bool done;
+    volatile bool ok;
+    size_t len;
+    char request[256];
+} http_state;
+
+static struct altcp_tls_config *tls_config;
+
+// Detach callbacks and close the connection (call with the lwIP lock held)
+static void http_close(void)
+{
+    struct altcp_pcb *pcb = http_state.pcb;
+    if (!pcb) return;
+    http_state.pcb = NULL;
+    altcp_arg(pcb, NULL);
+    altcp_recv(pcb, NULL);
+    altcp_err(pcb, NULL);
+    if (altcp_close(pcb) != ERR_OK) {
+        altcp_abort(pcb);
+    }
+}
+
+static void http_dns_found(const char *name, const ip_addr_t *ipaddr, void *arg)
+{
+    (void)name; (void)arg;
+    if (ipaddr) {
+        http_state.server = *ipaddr;
+        http_state.dns_ok = true;
+    }
+    http_state.dns_done = true;
+}
+
+// Called once the TCP connection and TLS handshake are complete
+static err_t http_connected(void *arg, struct altcp_pcb *pcb, err_t err)
+{
+    (void)arg;
+    if (err != ERR_OK) {
+        http_state.done = true;
+        return err;
+    }
+    err = altcp_write(pcb, http_state.request, strlen(http_state.request), TCP_WRITE_FLAG_COPY);
+    if (err == ERR_OK) {
+        err = altcp_output(pcb);
+    }
+    if (err != ERR_OK) {
+        printf("HTTP: failed to send request (%d)\n", err);
+        http_close();
+        http_state.done = true;
+    }
+    return ERR_OK;
+}
+
+static err_t http_recv(void *arg, struct altcp_pcb *pcb, struct pbuf *p, err_t err)
+{
+    (void)arg; (void)err;
+    if (!p) {
+        // Server closed the connection: with HTTP/1.0 that marks the end of the response
+        http_close();
+        http_state.ok = true;
+        http_state.done = true;
+        return ERR_OK;
+    }
+    size_t space = HTTP_BUF_SIZE - 1 - http_state.len;
+    size_t n = p->tot_len < space ? p->tot_len : space;
+    pbuf_copy_partial(p, http_buf + http_state.len, n, 0);
+    http_state.len += n;
+    http_buf[http_state.len] = '\0';
+    altcp_recved(pcb, p->tot_len);
+    pbuf_free(p);
+    return ERR_OK;
+}
+
+// Connection failed or was reset. For ERR_CLSD (TLS handshake failure) the
+// TLS context is still alive at this point; lwIP frees it right afterwards.
+static void http_err(void *arg, err_t err)
+{
+    (void)arg;
+    printf("HTTP: connection error (%d)\n", err);
+    if (err == ERR_CLSD && http_state.pcb) {
+        // Temporary diagnostic: if the server sent a TLS alert, show which one
+        // (RFC 5246 sec. 7.2: 40 = handshake_failure, 47 = illegal_parameter,
+        // 50 = decode_error, 51 = decrypt_error, 70 = protocol_version, ...)
+        mbedtls_ssl_context *ssl = (mbedtls_ssl_context *)altcp_tls_context(http_state.pcb);
+        if (ssl && ssl->in_msg && ssl->in_msgtype == MBEDTLS_SSL_MSG_ALERT) {
+            printf("HTTP: TLS alert from server: level %u, description %u\n",
+                   ssl->in_msg[0], ssl->in_msg[1]);
+        }
+    }
+    http_state.pcb = NULL;
+    http_state.done = true;
+}
+
+// Perform an HTTPS GET. On success returns a pointer to the NUL-terminated
+// response body (inside http_buf) and stores the HTTP status in *status.
+// Returns NULL on any network/TLS failure.
+static const char *https_get(const char *host, const char *path, int *status)
+{
+    memset(&http_state, 0, sizeof http_state);
+    http_buf[0] = '\0';
+    absolute_time_t deadline = make_timeout_time_ms(HTTP_TIMEOUT_MS);
+
+    // HTTP/1.0 + Connection: close avoids chunked encoding and lets us treat
+    // the server closing the connection as end-of-response. Yahoo rejects
+    // requests without a browser-like User-Agent.
+    snprintf(http_state.request, sizeof http_state.request,
+             "GET %s HTTP/1.0\r\n"
+             "Host: %s\r\n"
+             "User-Agent: Mozilla/5.0\r\n"
+             "Accept: application/json\r\n"
+             "Connection: close\r\n"
+             "\r\n",
+             path, host);
+
+    // Resolve the host name
+    cyw43_arch_lwip_begin();
+    err_t err = dns_gethostbyname(host, &http_state.server, http_dns_found, NULL);
+    cyw43_arch_lwip_end();
+    if (err == ERR_OK) {
+        http_state.dns_ok = http_state.dns_done = true;
+    } else if (err != ERR_INPROGRESS) {
+        printf("HTTP: DNS request failed (%d)\n", err);
+        return NULL;
+    }
+    if (!net_wait(&http_state.dns_done, deadline) || !http_state.dns_ok) {
+        printf("HTTP: could not resolve %s\n", host);
+        return NULL;
+    }
+
+    // Open a TLS connection. No CA certificate is configured, so the server
+    // certificate is NOT verified (encrypted, but not authenticated).
+    cyw43_arch_lwip_begin();
+    if (!tls_config) {
+        tls_config = altcp_tls_create_config_client(NULL, 0);
+    }
+    http_state.pcb = tls_config ? altcp_tls_new(tls_config, IPADDR_TYPE_ANY) : NULL;
+    if (!http_state.pcb) {
+        cyw43_arch_lwip_end();
+        printf("HTTP: failed to create TLS connection\n");
+        return NULL;
+    }
+    // Server Name Indication: required by most HTTPS hosts behind CDNs
+    mbedtls_ssl_set_hostname((mbedtls_ssl_context *)altcp_tls_context(http_state.pcb), host);
+    altcp_recv(http_state.pcb, http_recv);
+    altcp_err(http_state.pcb, http_err);
+    err = altcp_connect(http_state.pcb, &http_state.server, HTTPS_PORT, http_connected);
+    if (err != ERR_OK) {
+        http_close();
+    }
+    cyw43_arch_lwip_end();
+    if (err != ERR_OK) {
+        printf("HTTP: connect failed (%d)\n", err);
+        return NULL;
+    }
+
+    if (!net_wait(&http_state.done, deadline)) {
+        cyw43_arch_lwip_begin();
+        http_close();
+        cyw43_arch_lwip_end();
+        printf("HTTP: request to %s timed out\n", host);
+        return NULL;
+    }
+    if (!http_state.ok) {
+        return NULL;
+    }
+
+    // Status line: "HTTP/1.x NNN ..."
+    *status = 0;
+    sscanf(http_buf, "HTTP/%*s %d", status);
+
+    char *body = strstr(http_buf, "\r\n\r\n");
+    return body ? body + 4 : NULL;
+}
+
+// Temporary diagnostic: run mbedTLS's built-in known-answer tests for every
+// algorithm the HTTPS handshake uses, to check whether the crypto produces
+// correct results on the RP2040. Requires MBEDTLS_SELF_TEST.
+static void crypto_self_test(void)
+{
+    static const struct {
+        const char *name;
+        int (*test)(int verbose);
+    } tests[] = {
+        { "MD5",      mbedtls_md5_self_test },
+        { "SHA-1",    mbedtls_sha1_self_test },
+        { "SHA-256",  mbedtls_sha256_self_test },
+        { "SHA-512",  mbedtls_sha512_self_test },
+        { "AES",      mbedtls_aes_self_test },
+        { "CTR_DRBG", mbedtls_ctr_drbg_self_test },
+        { "MPI",      mbedtls_mpi_self_test },
+        { "ECP",      mbedtls_ecp_self_test },
+    };
+    printf("mbedTLS self-tests:\n");
+    for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
+        int ret = tests[i].test(0);
+        printf("  %-8s %s\n", tests[i].name, ret == 0 ? "passed" : "FAILED");
+    }
+}
+
+// Fetch the current price of `symbol` from Yahoo Finance. Returns true and
+// stores the value of "regularMarketPrice" in *price on success.
+static bool fetch_price(const char *symbol, double *price)
+{
+    char path[96];
+    snprintf(path, sizeof path, PRICE_PATH_FMT, symbol);
+
+    int status = 0;
+    const char *body = https_get(PRICE_HOST, path, &status);
+    if (!body) {
+        return false;
+    }
+    if (status != 200) {
+        printf("Price: HTTP status %d\n", status);
+        return false;
+    }
+
+    static const char key[] = "\"regularMarketPrice\":";
+    const char *field = strstr(body, key);
+    if (!field) {
+        printf("Price: regularMarketPrice not found in response\n");
+        return false;
+    }
+    char *end;
+    double value = strtod(field + strlen(key), &end);
+    if (end == field + strlen(key)) {
+        printf("Price: regularMarketPrice is not a number\n");
+        return false;
+    }
+    *price = value;
     return true;
 }
 
@@ -152,7 +415,8 @@ int main()
     Paint_DrawString_EN(4*Font12.Width + 2*round(delta_x), EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height, "-12h", &Font12, BLACK, WHITE);
     Paint_DrawString_EN(4*Font12.Width + 3*round(delta_x), EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height, " -6h", &Font12, BLACK, WHITE);
     Paint_DrawString_EN(EPD_2IN9_V2_HEIGHT - 4*Font12.Width, EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height, " -0h", &Font12, BLACK, WHITE);
-    Paint_DrawRectangle(1 + 4*Font12.Width, EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height - 1, EPD_2IN9_V2_HEIGHT, 25, BLACK, 1, false);
+    // Xend is the last valid column (HEIGHT - 1); x = HEIGHT would write past the end of image[]
+    Paint_DrawRectangle(1 + 4*Font12.Width, EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height - 1, EPD_2IN9_V2_HEIGHT - 1, Font24.Height + 1, BLACK, 1, false);
 
     // Push the frame buffer to the panel, then put it to sleep to save power
     EPD_2IN9_V2_Display(image);
@@ -201,14 +465,24 @@ int main()
     strftime(time, sizeof time, "%H:%M", gmtime(&local));
     printf("Local time (UTC%+g): %s %s\n", (double)UTC_OFFSET, date, time);
 
-    // Wake the display (Init brings it out of deep sleep)
-    // date in the bottom-left corner of the existing frame buffer
+    // wake the display
+    // date in the bottom-left corner
     // time in the bottom-right corner
+    // update frame buffer and go back to sleep
     EPD_2IN9_V2_Init();
     Paint_DrawString_EN(0, EPD_2IN9_V2_WIDTH - Font16.Height, date, &Font16, BLACK, WHITE);
     Paint_DrawString_EN(EPD_2IN9_V2_HEIGHT - 5*Font16.Width, EPD_2IN9_V2_WIDTH - Font16.Height, time, &Font16, BLACK, WHITE);
     EPD_2IN9_V2_Display(image);
     EPD_2IN9_V2_Sleep();
+
+    crypto_self_test();
+
+    // Get the current price of TICKER, retrying until it succeeds
+    double price;
+    while (!fetch_price(TICKER, &price)) {
+        sleep_ms(5000);
+    }
+    printf("%s price: %.2f\n", TICKER, price);
 
     while (true) {
         sleep_ms(1000);

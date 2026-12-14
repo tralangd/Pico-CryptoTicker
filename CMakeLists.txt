@@ -89,6 +89,8 @@ target_include_directories(CryptoTicker PRIVATE
 # Add any user requested libraries
 target_link_libraries(CryptoTicker 
         pico_cyw43_arch_lwip_poll
+        pico_lwip_mbedtls
+        pico_mbedtls
         hardware_spi
         )
 
