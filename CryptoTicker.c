@@ -231,7 +231,7 @@ static void http_err(void *arg, err_t err)
     (void)arg;
     printf("HTTP: connection error (%d)\n", err);
     if (err == ERR_CLSD && http_state.pcb) {
-        // Temporary diagnostic: if the server sent a TLS alert, show which one
+        // If the server sent a TLS alert, show which one
         // (RFC 5246 sec. 7.2: 40 = handshake_failure, 47 = illegal_parameter,
         // 50 = decode_error, 51 = decrypt_error, 70 = protocol_version, ...)
         mbedtls_ssl_context *ssl = (mbedtls_ssl_context *)altcp_tls_context(http_state.pcb);
@@ -323,31 +323,6 @@ static const char *https_get(const char *host, const char *path, int *status)
 
     char *body = strstr(http_buf, "\r\n\r\n");
     return body ? body + 4 : NULL;
-}
-
-// Temporary diagnostic: run mbedTLS's built-in known-answer tests for every
-// algorithm the HTTPS handshake uses, to check whether the crypto produces
-// correct results on the RP2040. Requires MBEDTLS_SELF_TEST.
-static void crypto_self_test(void)
-{
-    static const struct {
-        const char *name;
-        int (*test)(int verbose);
-    } tests[] = {
-        { "MD5",      mbedtls_md5_self_test },
-        { "SHA-1",    mbedtls_sha1_self_test },
-        { "SHA-256",  mbedtls_sha256_self_test },
-        { "SHA-512",  mbedtls_sha512_self_test },
-        { "AES",      mbedtls_aes_self_test },
-        { "CTR_DRBG", mbedtls_ctr_drbg_self_test },
-        { "MPI",      mbedtls_mpi_self_test },
-        { "ECP",      mbedtls_ecp_self_test },
-    };
-    printf("mbedTLS self-tests:\n");
-    for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
-        int ret = tests[i].test(0);
-        printf("  %-8s %s\n", tests[i].name, ret == 0 ? "passed" : "FAILED");
-    }
 }
 
 // Fetch the current price of `symbol` from Yahoo Finance. Returns true and
@@ -474,8 +449,6 @@ int main()
     Paint_DrawString_EN(EPD_2IN9_V2_HEIGHT - 5*Font16.Width, EPD_2IN9_V2_WIDTH - Font16.Height, time, &Font16, BLACK, WHITE);
     EPD_2IN9_V2_Display(image);
     EPD_2IN9_V2_Sleep();
-
-    crypto_self_test();
 
     // Get the current price of TICKER, retrying until it succeeds
     double price;

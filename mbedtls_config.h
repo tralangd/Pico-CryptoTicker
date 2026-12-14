@@ -77,10 +77,6 @@
 #define MBEDTLS_PEM_PARSE_C
 #define MBEDTLS_BASE64_C
 
-// Temporary diagnostic: build mbedTLS's built-in self-tests (see
-// crypto_self_test() in CryptoTicker.c). Remove once HTTPS is working.
-#define MBEDTLS_SELF_TEST
-
 // The following significantly speeds up mbedtls due to NIST optimizations.
 #define MBEDTLS_ECP_NIST_OPTIM
 

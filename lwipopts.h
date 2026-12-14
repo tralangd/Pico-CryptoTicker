@@ -91,11 +91,3 @@
 #define PPP_DEBUG                   LWIP_DBG_OFF
 #define SLIP_DEBUG                  LWIP_DBG_OFF
 #define DHCP_DEBUG                  LWIP_DBG_OFF
-
-// Temporary TLS diagnostics: print the mbedTLS error code when the HTTPS
-// handshake fails ("mbedtls_ssl_handshake failed: <code>"). LWIP_DEBUG is
-// forced on because Release builds define NDEBUG; all other lwIP debug
-// categories above stay off. Remove this block once HTTPS is working.
-#undef  LWIP_DEBUG
-#define LWIP_DEBUG                  1
-#define ALTCP_MBEDTLS_DEBUG         LWIP_DBG_ON
