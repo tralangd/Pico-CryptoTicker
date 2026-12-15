@@ -364,8 +364,8 @@ static void draw_time(uint8_t *image, const char *date, const char *time)
     // time in the bottom-right corner
     Paint_DrawString_EN(0, EPD_2IN9_V2_WIDTH - Font16.Height, date, &Font16, BLACK, WHITE);
     Paint_DrawString_EN(EPD_2IN9_V2_HEIGHT - 5*Font16.Width, EPD_2IN9_V2_WIDTH - Font16.Height, time, &Font16, BLACK, WHITE);
-    // refresh screen
-    EPD_2IN9_V2_Display(image);
+    // update screen without refresh
+    EPD_2IN9_V2_Display_Partial(image);
     return;
 }
 
@@ -386,11 +386,11 @@ static char* axis_str(double price)
         result[2] = buf[2];
         result[3] = buf[3];
     } else if (price < 100.0) {
-        snprintf(buf, sizeof buf, "%.0f", price);
-        result[0] = ' ';
-        result[1] = ' ';
-        result[2] = buf[0];
-        result[3] = buf[1];
+        snprintf(buf, sizeof buf, "%.1f", price);
+        result[0] = buf[0];
+        result[1] = buf[1];
+        result[2] = buf[2];
+        result[3] = buf[3];
     } else if (price < 1000.0) {
         snprintf(buf, sizeof buf, "%.0f", price);
         result[0] = ' ';
@@ -405,10 +405,10 @@ static char* axis_str(double price)
         result[3] = buf[3];
     } else if (price < 100000.0) {
         snprintf(buf, sizeof buf, "%.0f", price);
-        result[0] = ' ';
-        result[1] = buf[0];
-        result[2] = buf[1];
-        result[3] = 'k';
+        result[0] = buf[0];
+        result[1] = buf[1];
+        result[2] = '.';
+        result[3] = buf[2]; // 'k' is not printed, must be implied from context
     } else if (price < 1000000.0) {
         snprintf(buf, sizeof buf, "%.0f", price);
         result[0] = buf[0];
@@ -416,10 +416,10 @@ static char* axis_str(double price)
         result[2] = buf[2];
         result[3] = 'k';
     } else {
-        result[0] = 'X';
-        result[1] = 'X';
-        result[2] = 'X';
-        result[3] = 'X';
+        result[0] = '-';
+        result[1] = '-';
+        result[2] = '-';
+        result[3] = ' ';
     }
     result[4] = '\0';
     return result;
@@ -432,7 +432,7 @@ static void draw_price(uint8_t *image, const double *history, const int num_poin
     }
 
     // Draw current price in the top-right corner in 24px font, right-aligned
-    char price_str[10];
+    char price_str[12];
     snprintf(price_str, sizeof price_str, "$%.*f", (int)FRAC_DIGITS, history[0]);
     int price_width = strlen(price_str) * Font24.Width;
     Paint_DrawString_EN(EPD_2IN9_V2_HEIGHT - price_width, 0, price_str, &Font24, BLACK, WHITE);
@@ -471,8 +471,8 @@ static void draw_price(uint8_t *image, const double *history, const int num_poin
     }
     Paint_DrawPoint(x1, y0 - (int)((history[num_points - 1] - min_price) / range * (y0 - y1)), BLACK, DOT_PIXEL_1X1, DRAW_FILL_EMPTY);
 
-    // refresh screen
-    EPD_2IN9_V2_Display(image);
+    // update screen without refresh
+    EPD_2IN9_V2_Display_Partial(image);
 }
 
 int main()
@@ -555,7 +555,7 @@ int main()
     strftime(time, sizeof time, "%H:%M", gmtime(&local));
     printf("Local time (UTC%+g): %s %s\n", (double)UTC_OFFSET, date, time);
 
-    // update frame buffer with current date and time
+    // Draw initial date and time
     draw_time(image, date, time);
 
     // Get the current price of TICKER, retrying until it succeeds
@@ -574,9 +574,6 @@ int main()
 
     // Draw the initial price graph
     draw_price(image, history, num_points);
-
-    // end of setup, put screen to sleep
-    EPD_2IN9_V2_Sleep();
 
     while (true) {
         sleep_ms(1000);
