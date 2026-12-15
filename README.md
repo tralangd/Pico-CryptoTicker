@@ -18,6 +18,7 @@ Copy or rename ```.env-template``` to ```.env``` and enter your
 - Wi-Fi Password
 - the name of the ticker you wish to track (as listed on Yahoo Finance)
 - the ticker's display name
+- number of decimal places to display in current price
 - your local UTC timezone offset (will NOT automatically update during a daylight savings time change)
 
 Compile and run using VScode with the Raspberry Pi Pico extension.

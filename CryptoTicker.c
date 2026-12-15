@@ -358,6 +358,119 @@ static bool fetch_price(const char *symbol, double *price)
     return true;
 }
 
+static void draw_time(uint8_t *image, const char *date, const char *time)
+{
+    // date in the bottom-left corner
+    // time in the bottom-right corner
+    Paint_DrawString_EN(0, EPD_2IN9_V2_WIDTH - Font16.Height, date, &Font16, BLACK, WHITE);
+    Paint_DrawString_EN(EPD_2IN9_V2_HEIGHT - 5*Font16.Width, EPD_2IN9_V2_WIDTH - Font16.Height, time, &Font16, BLACK, WHITE);
+    // refresh screen
+    EPD_2IN9_V2_Display(image);
+    return;
+}
+
+static char* axis_str(double price)
+{
+    char buf[6];
+    static char result[5];
+    if (price < 1.0) {
+        snprintf(buf, sizeof buf, "%.3f", price);
+        result[0] = buf[1];
+        result[1] = buf[2];
+        result[2] = buf[3];
+        result[3] = buf[4];
+    } else if (price < 10.0) {
+        snprintf(buf, sizeof buf, "%.2f", price);
+        result[0] = buf[0];
+        result[1] = buf[1];
+        result[2] = buf[2];
+        result[3] = buf[3];
+    } else if (price < 100.0) {
+        snprintf(buf, sizeof buf, "%.0f", price);
+        result[0] = ' ';
+        result[1] = ' ';
+        result[2] = buf[0];
+        result[3] = buf[1];
+    } else if (price < 1000.0) {
+        snprintf(buf, sizeof buf, "%.0f", price);
+        result[0] = ' ';
+        result[1] = buf[0];
+        result[2] = buf[1];
+        result[3] = buf[2];
+    } else if (price < 10000.0) {
+        snprintf(buf, sizeof buf, "%.0f", price);
+        result[0] = buf[0];
+        result[1] = buf[1];
+        result[2] = buf[2];
+        result[3] = buf[3];
+    } else if (price < 100000.0) {
+        snprintf(buf, sizeof buf, "%.0f", price);
+        result[0] = ' ';
+        result[1] = buf[0];
+        result[2] = buf[1];
+        result[3] = 'k';
+    } else if (price < 1000000.0) {
+        snprintf(buf, sizeof buf, "%.0f", price);
+        result[0] = buf[0];
+        result[1] = buf[1];
+        result[2] = buf[2];
+        result[3] = 'k';
+    } else {
+        result[0] = 'X';
+        result[1] = 'X';
+        result[2] = 'X';
+        result[3] = 'X';
+    }
+    result[4] = '\0';
+    return result;
+}
+
+static void draw_price(uint8_t *image, const double *history)
+{
+    // Draw current price in the top-right corner in 24px font, right-aligned
+    char price_str[10];
+    snprintf(price_str, sizeof price_str, "$%.*f", (int)FRAC_DIGITS, history[0]);
+    int price_width = strlen(price_str) * Font24.Width;
+    Paint_DrawString_EN(EPD_2IN9_V2_HEIGHT - price_width, 0, price_str, &Font24, BLACK, WHITE);
+
+    // Get chart range and label y-axis
+    double min_price = history[0];
+    double max_price = history[0];
+    for (int ii = 1; ii < 266; ii++) {
+        if (history[ii] < min_price) min_price = history[ii];
+        if (history[ii] > max_price) max_price = history[ii];
+    }
+    max_price = 1.005*max_price;
+    min_price = 0.995*min_price;
+    double range = max_price - min_price;
+    char max_str[5];
+    char min_str[5];
+    snprintf(max_str, sizeof max_str, "%s", axis_str(max_price));
+    snprintf(min_str, sizeof min_str, "%s", axis_str(min_price));
+    Paint_DrawString_EN(0, Font24.Height, max_str, &Font12, BLACK, WHITE);
+    Paint_DrawString_EN(0, EPD_2IN9_V2_WIDTH - Font16.Height - 2*Font12.Height - 1, min_str, &Font12, BLACK, WHITE);
+
+
+    // Draw the price history in graph window
+    // x from (4*Font12.Width + 2) to (EPD_2IN9_V2_HEIGHT - 2)
+    // y from (EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height - 2) to (Font24.Height + 2)
+    int x0 = 4*Font12.Width + 2;
+    int x1 = EPD_2IN9_V2_HEIGHT - 2;
+    int y0 = EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height - 2;
+    int y1 = Font24.Height + 2;
+    for (int ii = 0; ii < 265; ii++) {
+        int x_start = x0 + ii;
+        int x_end   = x0 + ii;
+        int y_start = y0 - (int)((history[ii] - min_price) / range * (y0 - y1));
+        int y_end   = y0 - (int)((history[ii+1] - min_price) / range * (y0 - y1));
+        Paint_DrawLine(x_start, y_start, x_end, y_end, BLACK, DOT_PIXEL_1X1, DRAW_FILL_EMPTY);
+    }
+    Paint_DrawPoint(x1, y0 - (int)((history[265] - min_price) / range * (y0 - y1)), BLACK, DOT_PIXEL_1X1, DRAW_FILL_EMPTY);
+
+    // refresh screen
+    EPD_2IN9_V2_Display(image);
+}
+
 int main()
 {
     // Initialize USB/UART stdio
@@ -390,12 +503,10 @@ int main()
     Paint_DrawString_EN(4*Font12.Width + 2*round(delta_x), EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height, "-12h", &Font12, BLACK, WHITE);
     Paint_DrawString_EN(4*Font12.Width + 3*round(delta_x), EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height, " -6h", &Font12, BLACK, WHITE);
     Paint_DrawString_EN(EPD_2IN9_V2_HEIGHT - 4*Font12.Width, EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height, " -0h", &Font12, BLACK, WHITE);
-    // Xend is the last valid column (HEIGHT - 1); x = HEIGHT would write past the end of image[]
     Paint_DrawRectangle(1 + 4*Font12.Width, EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height - 1, EPD_2IN9_V2_HEIGHT - 1, Font24.Height + 1, BLACK, 1, false);
 
-    // Push the frame buffer to the panel, then put it to sleep to save power
+    // Push the frame buffer to the panel
     EPD_2IN9_V2_Display(image);
-    EPD_2IN9_V2_Sleep();
 
     // Initialise the wifi chip
     if (cyw43_arch_init()) {
@@ -440,15 +551,8 @@ int main()
     strftime(time, sizeof time, "%H:%M", gmtime(&local));
     printf("Local time (UTC%+g): %s %s\n", (double)UTC_OFFSET, date, time);
 
-    // wake the display
-    // date in the bottom-left corner
-    // time in the bottom-right corner
-    // update frame buffer and go back to sleep
-    EPD_2IN9_V2_Init();
-    Paint_DrawString_EN(0, EPD_2IN9_V2_WIDTH - Font16.Height, date, &Font16, BLACK, WHITE);
-    Paint_DrawString_EN(EPD_2IN9_V2_HEIGHT - 5*Font16.Width, EPD_2IN9_V2_WIDTH - Font16.Height, time, &Font16, BLACK, WHITE);
-    EPD_2IN9_V2_Display(image);
-    EPD_2IN9_V2_Sleep();
+    // update frame buffer with current date and time
+    draw_time(image, date, time);
 
     // Get the current price of TICKER, retrying until it succeeds
     double price;
@@ -456,6 +560,18 @@ int main()
         sleep_ms(5000);
     }
     printf("%s price: %.2f\n", TICKER, price);
+
+    // Initialize 24-hour price array
+    double history[266] ;
+    for (int ii = 0; ii < 266; ii++) {
+        history[ii] = price;
+    }
+
+    // Draw the initial price graph
+    draw_price(image, history);
+
+    // end of setup, put screen to sleep
+    EPD_2IN9_V2_Sleep();
 
     while (true) {
         sleep_ms(1000);

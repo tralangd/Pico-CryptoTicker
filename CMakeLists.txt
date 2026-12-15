@@ -69,6 +69,7 @@ target_compile_definitions(CryptoTicker PRIVATE
     WIFI_PASS=${WIFI_PASS}
     TICKER=${TICKER}
     DISP_NAME=${DISP_NAME}
+    FRAC_DIGITS=${FRAC_DIGITS}
     UTC_OFFSET=${UTC_OFFSET}
     )
 
