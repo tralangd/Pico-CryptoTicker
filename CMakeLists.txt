@@ -93,6 +93,7 @@ target_link_libraries(CryptoTicker
         pico_lwip_mbedtls
         pico_mbedtls
         hardware_spi
+        hardware_rtc
         )
 
 pico_add_extra_outputs(CryptoTicker)

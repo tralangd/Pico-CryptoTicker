@@ -5,6 +5,7 @@
 #include <math.h>
 #include "pico/stdlib.h"
 #include "pico/cyw43_arch.h"
+#include "hardware/rtc.h"
 #include "lwip/altcp.h"
 #include "lwip/altcp_tls.h"
 #include "lwip/dns.h"
@@ -27,6 +28,15 @@
 #define NTP_MSG_LEN     48
 #define NTP_DELTA       2208988800u // seconds from 1900-01-01 (NTP epoch) to 1970-01-01 (Unix epoch)
 #define NTP_TIMEOUT_MS  10000
+
+#define HTTPS_PORT          443
+#define HTTP_BUF_SIZE       8192    // headers + body; responses beyond this are truncated
+#define HTTP_TIMEOUT_MS     15000
+
+#define PRICE_HOST          "query1.finance.yahoo.com"
+#define PRICE_PATH_FMT      "/v8/finance/chart/%s?range=0m"
+
+#define PRICE_INTERVAL_MS   (326 * 1000)    // time between price history points
 
 // Shared between ntp_get_time() and the lwIP callbacks. Static so a late
 // callback after a timeout never writes to a dead stack frame.
@@ -132,16 +142,37 @@ static bool ntp_get_time(time_t *out)
     return true;
 }
 
+// Set the hardware RTC to local time (UTC + UTC_OFFSET hours)
+static void rtc_set_local(time_t utc)
+{
+    time_t local = utc + (time_t)(UTC_OFFSET * 3600);
+    struct tm tm;
+    gmtime_r(&local, &tm);
+    datetime_t dt = {
+        .year  = (int16_t)(tm.tm_year + 1900),
+        .month = (int8_t)(tm.tm_mon + 1),
+        .day   = (int8_t)tm.tm_mday,
+        .dotw  = (int8_t)tm.tm_wday,
+        .hour  = (int8_t)tm.tm_hour,
+        .min   = (int8_t)tm.tm_min,
+        .sec   = (int8_t)tm.tm_sec,
+    };
+    rtc_set_datetime(&dt);
+    // A new value takes up to 3 RTC clock cycles (~64 us) to become readable
+    sleep_us(64);
+}
+
+// Format an RTC reading as "YYYY-MM-DD" and "hh:mm"
+static void format_datetime(const datetime_t *dt, char *date, size_t date_len,
+                            char *time, size_t time_len)
+{
+    snprintf(date, date_len, "%04d-%02d-%02d", dt->year, dt->month, dt->day);
+    snprintf(time, time_len, "%02d:%02d", dt->hour, dt->min);
+}
+
 /* ------------------------------------------------------------------------ */
 /* Minimal HTTPS GET client (lwIP altcp + mbedTLS, HTTP/1.0)                */
 /* ------------------------------------------------------------------------ */
-
-#define HTTPS_PORT          443
-#define HTTP_BUF_SIZE       8192    // headers + body; responses beyond this are truncated
-#define HTTP_TIMEOUT_MS     15000
-
-#define PRICE_HOST          "query1.finance.yahoo.com"
-#define PRICE_PATH_FMT      "/v8/finance/chart/%s?range=0m"
 
 static char http_buf[HTTP_BUF_SIZE];
 
@@ -362,9 +393,9 @@ static void draw_time(uint8_t *image, const char *date, const char *time)
 {
     // date in the bottom-left corner
     // time in the bottom-right corner
+    Paint_ClearWindows(0, EPD_2IN9_V2_WIDTH - Font16.Height, EPD_2IN9_V2_HEIGHT - 1, EPD_2IN9_V2_WIDTH - 1 , WHITE);
     Paint_DrawString_EN(0, EPD_2IN9_V2_WIDTH - Font16.Height, date, &Font16, BLACK, WHITE);
     Paint_DrawString_EN(EPD_2IN9_V2_HEIGHT - 5*Font16.Width, EPD_2IN9_V2_WIDTH - Font16.Height, time, &Font16, BLACK, WHITE);
-    // update screen without refresh
     EPD_2IN9_V2_Display_Partial(image);
     return;
 }
@@ -425,24 +456,25 @@ static char* axis_str(double price)
     return result;
 }
 
-static void draw_price(uint8_t *image, const double *history, const int num_points)
+static void draw_price(uint8_t *image, const double *history, const bool *valid, const int num_points)
 {
     if (num_points <= 0) {
         return;
     }
 
-    // Draw current price in the top-right corner in 24px font, right-aligned
+    // Draw current (newest = last) price in the top-right corner in 24px font,
+    // right-aligned. Clear the old price first, in case the new one is shorter.
     char price_str[12];
-    snprintf(price_str, sizeof price_str, "$%.*f", (int)FRAC_DIGITS, history[0]);
-    int price_width = strlen(price_str) * Font24.Width;
-    Paint_DrawString_EN(EPD_2IN9_V2_HEIGHT - price_width, 0, price_str, &Font24, BLACK, WHITE);
+    snprintf(price_str, sizeof price_str, "$%.*f", (int)FRAC_DIGITS, history[num_points - 1]);
+    Paint_ClearWindows(EPD_2IN9_V2_HEIGHT - 11*Font24.Width, 0, EPD_2IN9_V2_HEIGHT, Font24.Height - 1, WHITE);
+    Paint_DrawString_EN(EPD_2IN9_V2_HEIGHT - (strlen(price_str) * Font24.Width), 0, price_str, &Font24, BLACK, WHITE);
 
     // Get chart range and label y-axis
-    double min_price = history[0];
-    double max_price = history[0];
-    for (int ii = 1; ii < num_points; ii++) {
-        if (history[ii] < min_price) min_price = history[ii];
-        if (history[ii] > max_price) max_price = history[ii];
+    double min_price = history[num_points - 1];
+    double max_price = history[num_points - 1];
+    for (int ii = 0; ii < num_points - 1; ii++) {
+        if (valid[ii] && (history[ii] < min_price)) min_price = history[ii];
+        if (valid[ii] && (history[ii] > max_price)) max_price = history[ii];
     }
     max_price = 1.005*max_price;
     min_price = 0.995*min_price;
@@ -451,25 +483,27 @@ static void draw_price(uint8_t *image, const double *history, const int num_poin
     char min_str[5];
     snprintf(max_str, sizeof max_str, "%s", axis_str(max_price));
     snprintf(min_str, sizeof min_str, "%s", axis_str(min_price));
+    Paint_ClearWindows(0, Font24.Height, 4*Font12.Width - 1, Font24.Height + Font12.Height - 1, WHITE);
+    Paint_ClearWindows(0, EPD_2IN9_V2_WIDTH - Font16.Height - 2*Font12.Height, 4*Font12.Width - 1, EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height - 1, WHITE);
     Paint_DrawString_EN(0, Font24.Height, max_str, &Font12, BLACK, WHITE);
-    Paint_DrawString_EN(0, EPD_2IN9_V2_WIDTH - Font16.Height - 2*Font12.Height - 1, min_str, &Font12, BLACK, WHITE);
+    Paint_DrawString_EN(0, EPD_2IN9_V2_WIDTH - Font16.Height - 2*Font12.Height, min_str, &Font12, BLACK, WHITE);
 
-
-    // Draw the price history in graph window
-    // x from (4*Font12.Width + 2) to (EPD_2IN9_V2_HEIGHT - 2)
-    // y from (EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height - 2) to (Font24.Height + 2)
-    int x0 = 4*Font12.Width + 2;
+    // graph window interior
+    // x from (4*Font12.Width + 1) to (EPD_2IN9_V2_HEIGHT - 2)
+    // y from (Font24.Height + 1) to (EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height - 2)
+    int x0 = 4*Font12.Width + 1;
     int x1 = EPD_2IN9_V2_HEIGHT - 2;
-    int y0 = EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height - 2;
-    int y1 = Font24.Height + 2;
+    int y0 = Font24.Height + 1;
+    int y1 = EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height - 2;
+    Paint_ClearWindows(x0, y0, x1, y1, WHITE);
     for (int ii = 0; ii < num_points - 1; ii++) {
         int x_start = x0 + ii;
         int x_end   = x0 + ii;
-        int y_start = y0 - (int)((history[ii] - min_price) / range * (y0 - y1));
-        int y_end   = y0 - (int)((history[ii+1] - min_price) / range * (y0 - y1));
-        Paint_DrawLine(x_start, y_start, x_end, y_end, BLACK, DOT_PIXEL_1X1, DRAW_FILL_EMPTY);
+        int y_start = y1 - (int)((history[ii] - min_price) / range * (y1 - y0));
+        int y_end   = y1 - (int)((history[ii+1] - min_price) / range * (y1 - y0));
+        if (valid[ii] && valid[ii+1]) Paint_DrawLine(x_start, y_start, x_end, y_end, BLACK, DOT_PIXEL_1X1, DRAW_FILL_EMPTY);
     }
-    Paint_DrawPoint(x1, y0 - (int)((history[num_points - 1] - min_price) / range * (y0 - y1)), BLACK, DOT_PIXEL_1X1, DRAW_FILL_EMPTY);
+    if (valid[num_points - 1]) Paint_DrawPoint(x1, y1 - (int)((history[num_points - 1] - min_price) / range * (y1 - y0)), BLACK, DOT_PIXEL_1X1, DRAW_FILL_EMPTY);
 
     // update screen without refresh
     EPD_2IN9_V2_Display_Partial(image);
@@ -502,12 +536,12 @@ int main()
     // rectangular border for price graph
     // with static time-delay labels beneath
     float delta_x = (EPD_2IN9_V2_HEIGHT - 8*Font12.Width)/4.0  ;
-    Paint_DrawString_EN(4*Font12.Width, EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height, "-24h", &Font12, BLACK, WHITE);
+    Paint_DrawString_EN(4*Font12.Width                   , EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height, "-24h", &Font12, BLACK, WHITE);
     Paint_DrawString_EN(4*Font12.Width + 1*round(delta_x), EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height, "-18h", &Font12, BLACK, WHITE);
     Paint_DrawString_EN(4*Font12.Width + 2*round(delta_x), EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height, "-12h", &Font12, BLACK, WHITE);
     Paint_DrawString_EN(4*Font12.Width + 3*round(delta_x), EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height, " -6h", &Font12, BLACK, WHITE);
     Paint_DrawString_EN(EPD_2IN9_V2_HEIGHT - 4*Font12.Width, EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height, " -0h", &Font12, BLACK, WHITE);
-    Paint_DrawRectangle(1 + 4*Font12.Width, EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height - 1, EPD_2IN9_V2_HEIGHT - 1, Font24.Height + 1, BLACK, 1, false);
+    Paint_DrawRectangle(4*Font12.Width + 1, Font24.Height, EPD_2IN9_V2_HEIGHT - 1, EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height - 1, BLACK, 1, false);
 
     // Push the frame buffer to the panel
     EPD_2IN9_V2_Display(image);
@@ -547,12 +581,14 @@ int main()
     while (!ntp_get_time(&now)) {
         sleep_ms(5000);
     }
-    // Shift UTC to local time using UTC_OFFSET (hours, from .env)
-    time_t local = now + (time_t)(UTC_OFFSET * 3600);
-    char date[11];
-    char time[6];
-    strftime(date, sizeof date, "%Y-%m-%d", gmtime(&local));
-    strftime(time, sizeof time, "%H:%M", gmtime(&local));
+    // Start the hardware RTC and set it to local time (UTC + UTC_OFFSET)
+    rtc_init();
+    rtc_set_local(now);
+    datetime_t dt;
+    rtc_get_datetime(&dt);
+    char date[20];  // sized for the widest int16/int8 values, avoiding truncation warnings
+    char time[12];
+    format_datetime(&dt, date, sizeof date, time, sizeof time);
     printf("Local time (UTC%+g): %s %s\n", (double)UTC_OFFSET, date, time);
 
     // Draw initial date and time
@@ -567,16 +603,77 @@ int main()
 
     // Initialize 24-hour price array
     const int num_points = EPD_2IN9_V2_HEIGHT - 4*Font12.Width - 2;
-    double history[num_points] ;
+    double history[num_points];
+    bool valid[num_points];
     for (int ii = 0; ii < num_points; ii++) {
         history[ii] = price;
+        valid[ii] = false;
     }
+    valid[num_points - 1] = true; // last price point is valid because we retried until success
 
     // Draw the initial price graph
-    draw_price(image, history, num_points);
+    draw_price(image, history, valid, num_points);
+
+    // Main loop: check the RTC about once a second
+    int8_t last_min = dt.min;
+    int8_t last_day = dt.day;
+    absolute_time_t next_price_time = make_timeout_time_ms(PRICE_INTERVAL_MS);
 
     while (true) {
-        sleep_ms(1000);
-    }
+        rtc_get_datetime(&dt);
 
+        // Midnight: recalibrate the RTC from NTP, then do a full refresh
+        // to clear partial-refresh ghosting. The hour check stops this from
+        // running again if the resync moves the clock back to 23:59.
+        if (dt.hour == 0 && dt.day != last_day) {
+            last_day = dt.day;
+            bool synced = false;
+            for (int attempt = 0; attempt < 3 && !synced; attempt++) {
+                synced = ntp_get_time(&now);
+            }
+            if (synced) {
+                rtc_set_local(now);
+                rtc_get_datetime(&dt);
+                printf("RTC recalibrated from NTP\n");
+            } else {
+                printf("NTP failed; keeping RTC time\n");
+            }
+            format_datetime(&dt, date, sizeof date, time, sizeof time);
+            draw_time(image, date, time);
+            EPD_2IN9_V2_Init(); // full refresh
+            EPD_2IN9_V2_Display_Base(image);
+            last_min = dt.min;
+        }
+
+        // New minute: update the date/time text
+        if (dt.min != last_min) {
+            last_min = dt.min;
+            format_datetime(&dt, date, sizeof date, time, sizeof time);
+            draw_time(image, date, time);
+        }
+
+        // Every PRICE_INTERVAL_MS: append the latest price (newest at the
+        // end) and redraw the chart. Scheduling from the previous deadline
+        // keeps the interval from drifting by the time each fetch takes.
+        if (time_reached(next_price_time)) {
+            next_price_time = delayed_by_ms(next_price_time, PRICE_INTERVAL_MS);
+            memmove(history, history + 1, (num_points - 1) * sizeof history[0]);
+            memmove(valid, valid + 1, (num_points - 1) * sizeof valid[0]);
+            if (fetch_price(TICKER, &price)) {
+                printf("%s price: %.2f\n", TICKER, price);
+                history[num_points - 1] = price;
+                valid[num_points - 1] = true;
+            } else {
+                // Repeat the last price so each point still stands for one interval
+                printf("Price fetch failed; repeating last price\n");
+                history[num_points - 1] = history[num_points - 2];
+                valid[num_points - 1] = false;
+            }
+            draw_price(image, history, valid, num_points);
+        }
+
+        // Service the Wi-Fi driver and lwIP (poll mode) until the next check
+        cyw43_arch_poll();
+        cyw43_arch_wait_for_work_until(make_timeout_time_ms(1000));
+    }
 }
