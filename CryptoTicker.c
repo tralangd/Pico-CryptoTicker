@@ -425,8 +425,12 @@ static char* axis_str(double price)
     return result;
 }
 
-static void draw_price(uint8_t *image, const double *history)
+static void draw_price(uint8_t *image, const double *history, const int num_points)
 {
+    if (num_points <= 0) {
+        return;
+    }
+
     // Draw current price in the top-right corner in 24px font, right-aligned
     char price_str[10];
     snprintf(price_str, sizeof price_str, "$%.*f", (int)FRAC_DIGITS, history[0]);
@@ -436,7 +440,7 @@ static void draw_price(uint8_t *image, const double *history)
     // Get chart range and label y-axis
     double min_price = history[0];
     double max_price = history[0];
-    for (int ii = 1; ii < 266; ii++) {
+    for (int ii = 1; ii < num_points; ii++) {
         if (history[ii] < min_price) min_price = history[ii];
         if (history[ii] > max_price) max_price = history[ii];
     }
@@ -458,14 +462,14 @@ static void draw_price(uint8_t *image, const double *history)
     int x1 = EPD_2IN9_V2_HEIGHT - 2;
     int y0 = EPD_2IN9_V2_WIDTH - Font16.Height - Font12.Height - 2;
     int y1 = Font24.Height + 2;
-    for (int ii = 0; ii < 265; ii++) {
+    for (int ii = 0; ii < num_points - 1; ii++) {
         int x_start = x0 + ii;
         int x_end   = x0 + ii;
         int y_start = y0 - (int)((history[ii] - min_price) / range * (y0 - y1));
         int y_end   = y0 - (int)((history[ii+1] - min_price) / range * (y0 - y1));
         Paint_DrawLine(x_start, y_start, x_end, y_end, BLACK, DOT_PIXEL_1X1, DRAW_FILL_EMPTY);
     }
-    Paint_DrawPoint(x1, y0 - (int)((history[265] - min_price) / range * (y0 - y1)), BLACK, DOT_PIXEL_1X1, DRAW_FILL_EMPTY);
+    Paint_DrawPoint(x1, y0 - (int)((history[num_points - 1] - min_price) / range * (y0 - y1)), BLACK, DOT_PIXEL_1X1, DRAW_FILL_EMPTY);
 
     // refresh screen
     EPD_2IN9_V2_Display(image);
@@ -562,13 +566,14 @@ int main()
     printf("%s price: %.2f\n", TICKER, price);
 
     // Initialize 24-hour price array
-    double history[266] ;
-    for (int ii = 0; ii < 266; ii++) {
+    const int num_points = EPD_2IN9_V2_HEIGHT - 4*Font12.Width - 2;
+    double history[num_points] ;
+    for (int ii = 0; ii < num_points; ii++) {
         history[ii] = price;
     }
 
     // Draw the initial price graph
-    draw_price(image, history);
+    draw_price(image, history, num_points);
 
     // end of setup, put screen to sleep
     EPD_2IN9_V2_Sleep();
