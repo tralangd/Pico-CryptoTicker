@@ -38,8 +38,21 @@
 
 #define PRICE_INTERVAL_MS   (326 * 1000)    // time between price history points
 
-// Shared between ntp_get_time() and the lwIP callbacks. Static so a late
-// callback after a timeout never writes to a dead stack frame.
+static char http_buf[HTTP_BUF_SIZE];
+
+// Shared between https_get() and the lwIP callbacks (static for the same reason as ntp_state)
+static struct {
+    struct altcp_pcb *pcb;
+    ip_addr_t server;
+    volatile bool dns_done;
+    volatile bool dns_ok;
+    volatile bool done;
+    volatile bool ok;
+    size_t len;
+    char request[256];
+} http_state;
+
+// Shared between ntp_get_time() and the lwIP callbacks. Static so a late callback after a timeout never writes to a dead stack frame.
 static struct {
     ip_addr_t server;
     volatile bool dns_done;
@@ -47,6 +60,8 @@ static struct {
     volatile bool done;
     time_t utc;
 } ntp_state;
+
+static struct altcp_tls_config *tls_config;
 
 static void ntp_dns_found(const char *name, const ip_addr_t *ipaddr, void *arg)
 {
@@ -169,27 +184,6 @@ static void format_datetime(const datetime_t *dt, char *date, size_t date_len,
     snprintf(date, date_len, "%04d-%02d-%02d", dt->year, dt->month, dt->day);
     snprintf(time, time_len, "%02d:%02d", dt->hour, dt->min);
 }
-
-/* ------------------------------------------------------------------------ */
-/* Minimal HTTPS GET client (lwIP altcp + mbedTLS, HTTP/1.0)                */
-/* ------------------------------------------------------------------------ */
-
-static char http_buf[HTTP_BUF_SIZE];
-
-// Shared between https_get() and the lwIP callbacks (static for the same
-// reason as ntp_state)
-static struct {
-    struct altcp_pcb *pcb;
-    ip_addr_t server;
-    volatile bool dns_done;
-    volatile bool dns_ok;
-    volatile bool done;
-    volatile bool ok;
-    size_t len;
-    char request[256];
-} http_state;
-
-static struct altcp_tls_config *tls_config;
 
 // Detach callbacks and close the connection (call with the lwIP lock held)
 static void http_close(void)
@@ -324,7 +318,7 @@ static const char *https_get(const char *host, const char *path, int *status)
         return NULL;
     }
     // Server Name Indication: required by most HTTPS hosts behind CDNs
-    mbedtls_ssl_set_hostname((mbedtls_ssl_context *)altcp_tls_context(http_state.pcb), host);
+    mbedtls_ssl_set_hostname((mbedtls_ssl_context*)altcp_tls_context(http_state.pcb), host);
     altcp_recv(http_state.pcb, http_recv);
     altcp_err(http_state.pcb, http_err);
     err = altcp_connect(http_state.pcb, &http_state.server, HTTPS_PORT, http_connected);
@@ -400,7 +394,7 @@ static void draw_time(uint8_t *image, const char *date, const char *time)
     return;
 }
 
-static char* axis_str(double price)
+static char *axis_str(double price)
 {
     char buf[6];
     static char result[5];
