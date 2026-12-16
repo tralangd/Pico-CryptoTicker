@@ -23,16 +23,10 @@ Copy or rename ```.env-template``` to ```.env``` and enter your
 
 Compile and run using VScode with the Raspberry Pi Pico extension.
 
-Alternatively, you can build from the command line:
-```
-cmake -S . -B build -DPICO_BOARD=pico_w
-cmake --build build
-```
-Then flash to Pico by coping the ```.uf2``` file to the board:
-```
-cp build/CryptoTicker.uf2 /Volumes/RPI-RP2
-```
-or if you have Picotool installed then you can flash to Pico with:
-```
-picotool load -x build/CryptoTicker.uf2
-```
+## Function
+
+The code performs the following functions:
+- Retrieves the stock price every 326 seconds
+- Displays the last 24 hours of price queries
+- Synchronizes the Pico's hardware RTC via NTP every 24 hours
+- Displays the current date and time
